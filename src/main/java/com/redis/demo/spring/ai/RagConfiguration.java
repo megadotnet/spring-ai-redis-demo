@@ -45,6 +45,13 @@ public class RagConfiguration {
     /** 上游 HTTP 读取超时，毫秒 */
     private static final int READ_TIMEOUT_MILLIS = 60_000;
 
+    /** Milvus 客户端默认端口与各类超时（秒） */
+    private static final int MILVUS_DEFAULT_PORT = 19530;
+    private static final int MILVUS_TIMEOUT_SECONDS = 30;
+
+    /** Ollama 模型管理（如拉取模型）超时 */
+    private static final Duration MODEL_MANAGEMENT_TIMEOUT = Duration.ofSeconds(30);
+
     /**
      * 上游 HTTP 客户端超时配置。
      * 层级关系必须保持：HTTP 读取超时(60s) &lt; RagController 业务超时(65s)
@@ -82,18 +89,18 @@ public class RagConfiguration {
         return new OllamaEmbeddingModel(ollamaApi,
                 OllamaEmbeddingOptions.builder().model(model).build(),
                 ObservationRegistry.create(),
-                ModelManagementOptions.builder().timeout(Duration.ofSeconds(30)).build());
+                ModelManagementOptions.builder().timeout(MODEL_MANAGEMENT_TIMEOUT).build());
     }
 
     @Bean
     public MilvusServiceClient milvusServiceClient(@Value("${spring.ai.vectorstore.milvus.client.host}") String host) {
         ConnectParam connectParam = ConnectParam.newBuilder()
                 .withHost(host)
-                .withPort(19530)
-                .withConnectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-                .withKeepAliveTime(30, java.util.concurrent.TimeUnit.SECONDS)
-                .withKeepAliveTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-                .withIdleTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+                .withPort(MILVUS_DEFAULT_PORT)
+                .withConnectTimeout(MILVUS_TIMEOUT_SECONDS, java.util.concurrent.TimeUnit.SECONDS)
+                .withKeepAliveTime(MILVUS_TIMEOUT_SECONDS, java.util.concurrent.TimeUnit.SECONDS)
+                .withKeepAliveTimeout(MILVUS_TIMEOUT_SECONDS, java.util.concurrent.TimeUnit.SECONDS)
+                .withIdleTimeout(MILVUS_TIMEOUT_SECONDS, java.util.concurrent.TimeUnit.SECONDS)
                 .build();
 
         return new MilvusServiceClient(connectParam);

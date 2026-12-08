@@ -25,6 +25,13 @@ public class AgentPlanner {
 
     private static final Logger logger = LoggerFactory.getLogger(AgentPlanner.class);
 
+    /** 未提供 AgentLimits 时的拆分上限与 query 长度兜底值 */
+    private static final int DEFAULT_MAX_SUB_QUESTIONS = 3;
+    private static final int DEFAULT_MAX_QUERY_LENGTH = 500;
+
+    /** 每个子问题最多生成的检索 query 数 */
+    private static final int MAX_QUERIES_PER_SUB_QUESTION = 1;
+
     private static final String SYSTEM_PROMPT_TEMPLATE = """
             你是检索任务规划器，不负责回答用户问题。
             将复杂问题拆成最多 %d 个互不重复、可独立检索的子问题。
@@ -50,17 +57,18 @@ public class AgentPlanner {
 
     @Autowired
     public AgentPlanner(ChatModel chatModel, AgentLimits limits) {
-        this(chatModel, limits != null ? limits.maxSubQuestions() : 3, 500);
+        this(chatModel, limits != null ? limits.maxSubQuestions() : DEFAULT_MAX_SUB_QUESTIONS,
+                DEFAULT_MAX_QUERY_LENGTH);
     }
 
     public AgentPlanner(ChatModel chatModel) {
-        this(chatModel, 3, 500);
+        this(chatModel, DEFAULT_MAX_SUB_QUESTIONS, DEFAULT_MAX_QUERY_LENGTH);
     }
 
     AgentPlanner(ChatModel chatModel, int maxSubQuestions, int maxQueryLength) {
         this.chatModel = chatModel;
-        this.maxSubQuestions = maxSubQuestions > 0 ? maxSubQuestions : 3;
-        this.maxQueryLength = maxQueryLength > 0 ? maxQueryLength : 500;
+        this.maxSubQuestions = maxSubQuestions > 0 ? maxSubQuestions : DEFAULT_MAX_SUB_QUESTIONS;
+        this.maxQueryLength = maxQueryLength > 0 ? maxQueryLength : DEFAULT_MAX_QUERY_LENGTH;
     }
 
     /**
@@ -130,7 +138,7 @@ public class AgentPlanner {
                                     .filter(q -> q != null && !q.isBlank())
                                     .map(q -> q.substring(
                                             0, Math.min(q.length(), maxQueryLength)))
-                                    .limit(1)
+                                    .limit(MAX_QUERIES_PER_SUB_QUESTION)
                                     .toList();
 
                     if (queries.isEmpty()) {

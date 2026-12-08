@@ -14,7 +14,12 @@ import java.nio.charset.StandardCharsets;
  * 从URL读取Markdown内容的工具类
  */
 public class MarkdownUrlReader {
-    
+
+    private static final int CONNECT_TIMEOUT_MILLIS = 10_000;
+    private static final int READ_TIMEOUT_MILLIS = 30_000;
+    private static final String USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36";
+
     private static final Logger logger = LoggerFactory.getLogger(MarkdownUrlReader.class);
     
     /**
@@ -30,10 +35,9 @@ public class MarkdownUrlReader {
         URLConnection connection = url.openConnection();
         
         // 设置连接参数
-        connection.setConnectTimeout(10000); // 10秒连接超时
-        connection.setReadTimeout(30000); // 30秒读取超时
-        connection.setRequestProperty("User-Agent", 
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36");
+        connection.setConnectTimeout(CONNECT_TIMEOUT_MILLIS);
+        connection.setReadTimeout(READ_TIMEOUT_MILLIS);
+        connection.setRequestProperty("User-Agent", USER_AGENT);
         connection.setRequestProperty("Accept", "text/markdown, text/plain, */*");
         connection.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
         

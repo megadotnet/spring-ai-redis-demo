@@ -19,16 +19,26 @@ public record AgentLimits(
         int maxContextCharacters,
         Duration totalTimeout
 ) {
+    // 各限制项缺省值（agent.limits.* 未配置或配置非法时回退）
+    private static final int DEFAULT_MAX_SUB_QUESTIONS = 3;
+    private static final int DEFAULT_MAX_INITIAL_QUERIES = 3;
+    private static final int DEFAULT_MAX_SUPPLEMENTAL_QUERIES = 1;
+    private static final int DEFAULT_MAX_TOOL_CALLS = 4;
+    private static final int DEFAULT_MAX_TOP_K = 20;
+    private static final int DEFAULT_MAX_EVIDENCE = 12;
+    private static final int DEFAULT_MAX_CONTEXT_CHARACTERS = 12_000;
+    private static final Duration DEFAULT_TOTAL_TIMEOUT = Duration.ofSeconds(55);
+
     public AgentLimits {
-        maxSubQuestions = positiveOrDefault(maxSubQuestions, 3);
-        maxInitialQueries = positiveOrDefault(maxInitialQueries, 3);
-        maxSupplementalQueries = positiveOrDefault(maxSupplementalQueries, 1);
-        maxToolCalls = positiveOrDefault(maxToolCalls, 4);
-        maxTopK = positiveOrDefault(maxTopK, 20);
-        maxEvidence = positiveOrDefault(maxEvidence, 12);
-        maxContextCharacters = positiveOrDefault(maxContextCharacters, 12_000);
+        maxSubQuestions = positiveOrDefault(maxSubQuestions, DEFAULT_MAX_SUB_QUESTIONS);
+        maxInitialQueries = positiveOrDefault(maxInitialQueries, DEFAULT_MAX_INITIAL_QUERIES);
+        maxSupplementalQueries = positiveOrDefault(maxSupplementalQueries, DEFAULT_MAX_SUPPLEMENTAL_QUERIES);
+        maxToolCalls = positiveOrDefault(maxToolCalls, DEFAULT_MAX_TOOL_CALLS);
+        maxTopK = positiveOrDefault(maxTopK, DEFAULT_MAX_TOP_K);
+        maxEvidence = positiveOrDefault(maxEvidence, DEFAULT_MAX_EVIDENCE);
+        maxContextCharacters = positiveOrDefault(maxContextCharacters, DEFAULT_MAX_CONTEXT_CHARACTERS);
         totalTimeout = totalTimeout == null
-                ? Duration.ofSeconds(55)
+                ? DEFAULT_TOTAL_TIMEOUT
                 : totalTimeout;
     }
 

@@ -98,6 +98,21 @@ public class DeepSeekOcrDocumentReader {
      */
     private static final int REQUEST_TIMEOUT_SECONDS = 120;
 
+    /**
+     * API 连接超时时间（秒）
+     */
+    private static final int CONNECT_TIMEOUT_SECONDS = 30;
+
+    /**
+     * 单次 OCR 请求的 max_tokens 上限
+     */
+    private static final int MAX_TOKENS = 4096;
+
+    /**
+     * OCR Markdown 结果的默认保存目录
+     */
+    private static final String DEFAULT_OUTPUT_DIRECTORY = "ocr-output";
+
     private final String apiKey;
     private final String model;
     private final RestTemplate restTemplate;
@@ -107,7 +122,7 @@ public class DeepSeekOcrDocumentReader {
     /**
      * 保存OCR结果的目录
      */
-    private String outputDirectory = "ocr-output";
+    private String outputDirectory = DEFAULT_OUTPUT_DIRECTORY;
 
     /**
      * 构造函数
@@ -132,7 +147,7 @@ public class DeepSeekOcrDocumentReader {
 
         // 配置带超时的 RestTemplate
         this.restTemplate = new RestTemplateBuilder()
-                .connectTimeout(Duration.ofSeconds(30))
+                .connectTimeout(Duration.ofSeconds(CONNECT_TIMEOUT_SECONDS))
                 .readTimeout(Duration.ofSeconds(REQUEST_TIMEOUT_SECONDS))
                 .build();
 
@@ -311,7 +326,7 @@ public class DeepSeekOcrDocumentReader {
         // 构造请求体 - 使用多模态消息格式 (image_url 类型)
         Map<String, Object> requestBody = new HashMap<>();
         requestBody.put("model", model);
-        requestBody.put("max_tokens", 4096);
+        requestBody.put("max_tokens", MAX_TOKENS);
 
         // 构造 messages 数组
         List<Map<String, Object>> messages = new ArrayList<>();

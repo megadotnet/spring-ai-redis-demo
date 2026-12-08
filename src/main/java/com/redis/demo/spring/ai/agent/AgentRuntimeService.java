@@ -12,6 +12,7 @@ import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Stage 2 有界 Agent Runtime：多步、有界状态流。
@@ -30,6 +31,15 @@ import java.util.concurrent.Callable;
 public class AgentRuntimeService {
 
     private static final Logger logger = LoggerFactory.getLogger(AgentRuntimeService.class);
+
+    /** 请求未指定 topK 时的默认召回数（上限仍受 AgentLimits.maxTopK 约束） */
+    private static final int DEFAULT_TOP_K = 10;
+
+    /** 单条 question 的最大字符数 */
+    private static final int MAX_QUESTION_LENGTH = 4_000;
+
+    /** trace event 中 query hash 的保留前缀长度（SHA-256 hex 前 16 位） */
+    private static final int HASH_PREFIX_LENGTH = 16;
 
     private final AgentPlanner planner;
     private final QueryRewriteService rewriteService;
@@ -276,7 +286,7 @@ public class AgentRuntimeService {
             telemetry.increment("rag.agent.tool.calls", "failure");
             return List.of();
         } finally {
-            long elapsed = (System.nanoTime() - start) / 1_000_000;
+            long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
             events.add(new AgentTraceEvent(
                     "retrieve",
                     "hybrid_retrieve",
@@ -308,7 +318,7 @@ public class AgentRuntimeService {
     }
 
     private int clampTopK(Integer requested) {
-        int value = requested == null ? 10 : requested;
+        int value = requested == null ? DEFAULT_TOP_K : requested;
         return Math.max(1, Math.min(value, limits.maxTopK()));
     }
 
@@ -317,7 +327,7 @@ public class AgentRuntimeService {
                 || request.question().isBlank()) {
             throw new IllegalArgumentException("question is required");
         }
-        if (request.question().length() > 4_000) {
+        if (request.question().length() > MAX_QUESTION_LENGTH) {
             throw new IllegalArgumentException("question is too long");
         }
     }
@@ -327,7 +337,7 @@ public class AgentRuntimeService {
             return HexFormat.of().formatHex(
                     MessageDigest.getInstance("SHA-256")
                             .digest(value.getBytes(StandardCharsets.UTF_8))
-            ).substring(0, 16);
+            ).substring(0, HASH_PREFIX_LENGTH);
         } catch (Exception ex) {
             return "unavailable";
         }
@@ -346,7 +356,7 @@ public class AgentRuntimeService {
         } catch (Exception ex) {
             throw new IllegalStateException("Agent stage failed: " + stage, ex);
         } finally {
-            long elapsed = (System.nanoTime() - start) / 1_000_000;
+            long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
             events.add(new AgentTraceEvent(
                     stage,
                     null,

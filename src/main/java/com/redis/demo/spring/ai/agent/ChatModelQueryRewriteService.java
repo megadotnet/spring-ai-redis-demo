@@ -26,6 +26,14 @@ public class ChatModelQueryRewriteService implements QueryRewriteService {
     private static final Logger logger =
             LoggerFactory.getLogger(ChatModelQueryRewriteService.class);
 
+    /** 补充检索 query 的最大条数与单条长度上限 */
+    private static final int MAX_QUERIES = 2;
+    private static final int MAX_QUERY_LENGTH = 500;
+
+    /** 传给改写模型的证据预览规模：条数与单条字符数 */
+    private static final int EVIDENCE_PREVIEW_COUNT = 5;
+    private static final int EVIDENCE_PREVIEW_CHARS = 300;
+
     private final ChatModel chatModel;
     private final ObjectMapper objectMapper = JsonMapper.builder().build();
 
@@ -41,18 +49,18 @@ public class ChatModelQueryRewriteService implements QueryRewriteService {
 
         String system = """
                 你是知识库检索 query 改写器。
-                根据用户问题、已有证据摘要和证据缺口，生成最多 2 个补充检索 query。
+                根据用户问题、已有证据摘要和证据缺口，生成最多 %d 个补充检索 query。
                 query 应直接用于文档检索，不要回答用户问题。
                 只返回 JSON：{"queries":["query1","query2"]}
                 不要返回 Markdown 代码块。
-                """;
+                """.formatted(MAX_QUERIES);
 
         List<String> evidencePreview = currentEvidence.stream()
-                .limit(5)
+                .limit(EVIDENCE_PREVIEW_COUNT)
                 .map(e -> e.content() == null
                         ? ""
                         : e.content().substring(0,
-                                Math.min(e.content().length(), 300)))
+                                Math.min(e.content().length(), EVIDENCE_PREVIEW_CHARS)))
                 .toList();
 
         String input;
@@ -92,9 +100,9 @@ public class ChatModelQueryRewriteService implements QueryRewriteService {
                     .map(String.class::cast)
                     .map(String::trim)
                     .filter(q -> !q.isBlank())
-                    .map(q -> q.substring(0, Math.min(500, q.length())))
+                    .map(q -> q.substring(0, Math.min(MAX_QUERY_LENGTH, q.length())))
                     .distinct()
-                    .limit(2)
+                    .limit(MAX_QUERIES)
                     .toList();
         } catch (Exception ex) {
             logger.warn("QueryRewrite failed: {}", ex.getMessage());

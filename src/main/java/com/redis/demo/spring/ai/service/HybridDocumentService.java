@@ -25,6 +25,9 @@ public class HybridDocumentService {
 
     private static final Logger logger = LoggerFactory.getLogger(HybridDocumentService.class);
 
+    private static final String EXT_DOCX = ".docx";
+    private static final String EXT_PDF = ".pdf";
+
     private final RAGFlowDocxParser customDocxParser = new RAGFlowDocxParser();
 
     // DeepSeek-OCR 文档读取器
@@ -80,7 +83,7 @@ public class HybridDocumentService {
 
     public List<Document> loadDocDirect(Resource resource) throws IOException, InvalidFormatException {
         String filename = resource.getFilename();
-        if (filename.endsWith(".docx")) {
+        if (filename.endsWith(EXT_DOCX)) {
             // 由于 RAGFlowDocxParser 只接受文件路径，我们暂时仍需要获取文件路径
             // 但我们可以检查是否可以访问文件
             if (resource.isFile()) {
@@ -99,7 +102,7 @@ public class HybridDocumentService {
             } else {
                 throw new IOException("DOCX files must be accessed as files, not as streams");
             }
-        } else if (filename.endsWith(".pdf")) {
+        } else if (filename.endsWith(EXT_PDF)) {
             // 使用 DeepSeek-OCR 多模态 API 处理 PDF 文档
             // 通过硅基流动 API 将 PDF 转换为 Markdown 格式
             logger.info("开始使用 DeepSeek-OCR 处理 PDF 文件: {}", filename);

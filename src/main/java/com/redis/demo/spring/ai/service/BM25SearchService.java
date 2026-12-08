@@ -40,6 +40,13 @@ public class BM25SearchService {
     private static final String FIELD_ID = "id";
     private static final String FIELD_CONTENT = "content";
 
+    /** BM25 参数缺省值（k1 词频饱和度、b 长度归一化），与 RagConfiguration 默认值一致 */
+    private static final float DEFAULT_K1 = 1.2f;
+    private static final float DEFAULT_B = 0.75f;
+
+    /** 日志中 query 预览的最大字符数 */
+    private static final int LOG_QUERY_PREVIEW_LENGTH = 30;
+
     private Directory directory;
     private Analyzer analyzer;
     private final float k1;
@@ -58,8 +65,8 @@ public class BM25SearchService {
     public BM25SearchService(Analyzer analyzer, float k1, float b) {
         this.directory = new ByteBuffersDirectory();
         this.analyzer = analyzer != null ? analyzer : new StandardAnalyzer();
-        this.k1 = k1 > 0 ? k1 : 1.2f;
-        this.b = (b >= 0 && b <= 1.0f) ? b : 0.75f;
+        this.k1 = k1 > 0 ? k1 : DEFAULT_K1;
+        this.b = (b >= 0 && b <= 1.0f) ? b : DEFAULT_B;
         this.documentStore = new HashMap<>();
         this.lock = new ReentrantReadWriteLock();
         this.indexBuilt = false;
@@ -269,7 +276,7 @@ public class BM25SearchService {
             reader.close();
 
             logger.debug("BM25 search for '{}' returned {} results",
-                    queryText.substring(0, Math.min(30, queryText.length())), results.size());
+                    queryText.substring(0, Math.min(LOG_QUERY_PREVIEW_LENGTH, queryText.length())), results.size());
 
             return results;
 

@@ -33,6 +33,17 @@ public class RAGFlowDocxParser {
         static final String OTHER = "Ot";    // 其他类型
     }
 
+    /** 表格至少需要「表头 + 1 行数据」才有意义 */
+    private static final int MIN_TABLE_ROWS = 2;
+
+    /** 列数超过该值视为宽表，按分号拼接单元格而非整表换行 */
+    private static final int WIDE_TABLE_MIN_COLUMNS = 4;
+
+    /** 块类型判定的 token 统计阈值：有效 token 最少长度与 TEXT/LONG_TEXT 分界 */
+    private static final int MIN_TOKEN_LENGTH = 2;
+    private static final int TEXT_MIN_VALID_TOKENS = 3;
+    private static final int LONG_TEXT_MIN_VALID_TOKENS = 12;
+
     /**
      * 解析DOCX文档的主要方法
      * 根据提供的文件路径或字节数组解析DOCX文档，并返回解析结果
@@ -152,7 +163,7 @@ public class RAGFlowDocxParser {
      * @return 格式化后的表格内容列表
      */
     private List<String> formatTableContent(List<List<String>> data) {
-        if (data.size() < 2) {
+        if (data.size() < MIN_TABLE_ROWS) {
             return Collections.emptyList();
         }
 
@@ -232,7 +243,7 @@ public class RAGFlowDocxParser {
             }
         }
 
-        return colCount > 3 ? lines : Collections.singletonList(String.join("\n", lines));
+        return colCount >= WIDE_TABLE_MIN_COLUMNS ? lines : Collections.singletonList(String.join("\n", lines));
     }
 
     /**
@@ -282,10 +293,10 @@ public class RAGFlowDocxParser {
 
         // 基于token数量判断文本类型
         String[] tokens = text.split("\\s+");
-        long validTokens = Arrays.stream(tokens).filter(t -> t.length() > 1).count();
+        long validTokens = Arrays.stream(tokens).filter(t -> t.length() >= MIN_TOKEN_LENGTH).count();
 
-        if (validTokens > 3) {
-            return validTokens < 12 ? BlockType.TEXT : BlockType.LONG_TEXT;
+        if (validTokens > TEXT_MIN_VALID_TOKENS) {
+            return validTokens < LONG_TEXT_MIN_VALID_TOKENS ? BlockType.TEXT : BlockType.LONG_TEXT;
         }
 
         return BlockType.OTHER;

@@ -31,6 +31,17 @@ public class RagDataLoader implements ApplicationRunner {
 	// 定义关键字数组
 	public static final String[] KEYS = { "name", "abv", "ibu", "description" };
 
+	// 集合中已有文档数达到该阈值时跳过摄取（幂等）
+	private static final int MIN_EXISTING_DOCUMENTS = 10;
+
+	// 解压后 JSON 资源的逻辑文件名
+	private static final String JSON_RESOURCE_NAME = "beers.json";
+
+	private static final String EXT_DOCX = ".docx";
+	private static final String EXT_PDF = ".pdf";
+	private static final String EXT_GZ = ".gz";
+	private static final String EXT_ZIP = ".zip";
+
 	// 获取数据资源
 	@Value("classpath:/data/beers.json.gz")
 	private Resource data;
@@ -109,7 +120,7 @@ public class RagDataLoader implements ApplicationRunner {
 		String filename = file.getFilename();
 
 		// docx / pdf：由各自的读取器直接产出文档，不需要解压也不需要 JSON reader
-		if (filename != null && (filename.endsWith(".docx") || filename.endsWith(".pdf"))) {
+		if (filename != null && (filename.endsWith(EXT_DOCX) || filename.endsWith(EXT_PDF))) {
 			logger.info("Creating Embeddings...");
 			return TokenLimitEnforcer.enforceTokenLimit(hybridDocumentService.loadDocDirect(file));
 		}
@@ -117,15 +128,15 @@ public class RagDataLoader implements ApplicationRunner {
 		// 其余都按 JSON 处理：gz / zip 先解压，再把（解压后的）资源交给 JSON reader；
 		// 以前这一段跟在 if-else 链的 else 里，.gz 分支根本走不到，压缩数据会静默加载 0 条
 		Resource jsonResource = file;
-		if (filename != null && filename.endsWith(".gz")) {
+		if (filename != null && filename.endsWith(EXT_GZ)) {
 			logger.info("Decompressing GZIP file: {}", filename);
 			GZIPInputStream inputStream = new GZIPInputStream(file.getInputStream());
-			jsonResource = new InputStreamResource(inputStream, "beers.json");
-		} else if (filename != null && filename.endsWith(".zip")) {
+			jsonResource = new InputStreamResource(inputStream, JSON_RESOURCE_NAME);
+		} else if (filename != null && filename.endsWith(EXT_ZIP)) {
 			logger.info("Decompressing ZIP file: {}", filename);
 			ZipInputStream zipinputStream = new ZipInputStream(file.getInputStream());
 			zipinputStream.getNextEntry();
-			jsonResource = new InputStreamResource(zipinputStream, "beers.json");
+			jsonResource = new InputStreamResource(zipinputStream, JSON_RESOURCE_NAME);
 		}
 
 		logger.info("Creating Embeddings...");
@@ -190,7 +201,7 @@ public class RagDataLoader implements ApplicationRunner {
 	private boolean checkDbCollectionRecords() {
 		try {
 			int numDocs = documentCountProvider.getDocumentCount(indexName);
-			if (numDocs >= 10) {
+			if (numDocs >= MIN_EXISTING_DOCUMENTS) {
 				logger.info("Embeddings already loaded (found {} documents). Skipping", numDocs);
 				return true;
 			}

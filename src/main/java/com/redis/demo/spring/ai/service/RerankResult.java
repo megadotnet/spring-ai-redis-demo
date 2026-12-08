@@ -8,6 +8,9 @@ import org.springframework.ai.document.Document;
  */
 public class RerankResult implements Comparable<RerankResult> {
 
+    /** toString 中文档预览的最大字符数 */
+    private static final int TEXT_PREVIEW_LENGTH = 50;
+
     private final Document document;
     private final double relevanceScore;
 
@@ -35,7 +38,7 @@ public class RerankResult implements Comparable<RerankResult> {
         return "RerankResult{" +
                 "relevanceScore=" + relevanceScore +
                 ", documentText='"
-                + (document != null ? document.getText().substring(0, Math.min(50, document.getText().length())) + "..."
+                + (document != null ? document.getText().substring(0, Math.min(TEXT_PREVIEW_LENGTH, document.getText().length())) + "..."
                         : "null")
                 + '\'' +
                 '}';

@@ -22,6 +22,15 @@ public class FileDownloader {
     // 使用一个示例数据URL替代原来的无效URL
     public static final String DATA_BEERS_JSON_GZ = "https://arxiv.org/pdf/2506.10380";
 
+    private static final int CONNECT_TIMEOUT_MILLIS = 10_000;
+    private static final int READ_TIMEOUT_MILLIS = 60_000;
+    private static final String TEMP_FILE_PREFIX = "beers-";
+    private static final String ARXIV_HOST_MARKER = "arxiv.org";
+    private static final String ARXIV_FILE_EXTENSION = ".pdf";
+    // 不含点：下方统一通过 "." + fileExtension 拼接扩展名
+    private static final String DEFAULT_FILE_EXTENSION = "json";
+    private static final int HTTP_ERROR_STATUS_THRESHOLD = 400;
+
     /**
      * 下载文件到临时文件并返回Resource
      * 
@@ -32,26 +41,26 @@ public class FileDownloader {
         String fileExtension;
 
         // 检查是否是arxiv.org的URL
-        if (DATA_BEERS_JSON_GZ.contains("arxiv.org")) {
+        if (DATA_BEERS_JSON_GZ.contains(ARXIV_HOST_MARKER)) {
             // 对于arxiv.org链接，使用.pdf作为扩展名
-            fileExtension = ".pdf";
+            fileExtension = ARXIV_FILE_EXTENSION;
         } else {
             // 从URL中提取文件扩展名作为后缀
             fileExtension = getFileExtension(DATA_BEERS_JSON_GZ);
             if (fileExtension == null || fileExtension.isEmpty()) {
-                fileExtension = ".json"; // 默认后缀
+                fileExtension = DEFAULT_FILE_EXTENSION; // 默认后缀
             }
             fileExtension = "." + fileExtension;
         }
-        Path tempFile = Files.createTempFile("beers-", fileExtension);
+        Path tempFile = Files.createTempFile(TEMP_FILE_PREFIX, fileExtension);
         logger.info("Downloading data file from: {} to: {}", DATA_BEERS_JSON_GZ, tempFile);
 
         URL downloadUrl = new URL(DATA_BEERS_JSON_GZ);
         URLConnection connection = downloadUrl.openConnection();
 
         // 设置连接超时
-        connection.setConnectTimeout(10000); // 10s
-        connection.setReadTimeout(60000); // 60s
+        connection.setConnectTimeout(CONNECT_TIMEOUT_MILLIS);
+        connection.setReadTimeout(READ_TIMEOUT_MILLIS);
 
         // 设置用户代理以避免被识别为自动化请求
         connection.setRequestProperty("User-Agent",
@@ -103,7 +112,7 @@ public class FileDownloader {
             java.net.HttpURLConnection httpConnection = (java.net.HttpURLConnection) connection;
             int responseCode = httpConnection.getResponseCode();
 
-            if (responseCode >= 400) {
+            if (responseCode >= HTTP_ERROR_STATUS_THRESHOLD) {
                 logger.error("HTTP error response code: {}", responseCode);
                 throw new IOException(
                         "Server returned HTTP response code: " + responseCode + " for URL: " + DATA_BEERS_JSON_GZ);

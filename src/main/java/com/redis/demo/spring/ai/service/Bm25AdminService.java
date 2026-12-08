@@ -24,6 +24,9 @@ public class Bm25AdminService {
 
     private static final Logger logger = LoggerFactory.getLogger(Bm25AdminService.class);
 
+    /** BM25 与 Milvus 计数一致性容忍度分母：|mem-milvus| <= max(1, milvus / 20) 即约 5% */
+    private static final int CONSISTENCY_TOLERANCE_DIVISOR = 20;
+
     private final ObjectProvider<BM25SearchService> bm25ServiceProvider;
     private final ObjectProvider<BM25DocumentPersistenceService> persistenceServiceProvider;
     private final DocumentCountProvider documentCountProvider;
@@ -61,7 +64,7 @@ public class Bm25AdminService {
 
         boolean healthy = indexBuilt && memCount > 0;
         boolean consistent = healthy && milvusCount > 0
-                && Math.abs(memCount - milvusCount) <= Math.max(1, milvusCount / 20);
+                && Math.abs(memCount - milvusCount) <= Math.max(1, milvusCount / CONSISTENCY_TOLERANCE_DIVISOR);
         String recommendation = buildRecommendation(hybridEnabled, healthy, consistent, milvusCount, memCount);
 
         return new Bm25StatusResponse(hybridEnabled, indexBuilt, memCount, redisConfigured, redisAvailable,

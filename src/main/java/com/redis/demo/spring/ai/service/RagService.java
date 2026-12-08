@@ -29,6 +29,9 @@ public class RagService {
 
 	private static final Logger logger = LoggerFactory.getLogger(RagService.class);
 
+	/** 评测/测试检索入口未传 topK 时的默认召回数 */
+	private static final int DEFAULT_RETRIEVAL_TOP_K = 5;
+
 	@Value("classpath:/prompts/system-qa.st")
 	private Resource systemBeerPrompt;
 
@@ -165,7 +168,7 @@ public class RagService {
 	public List<RetrievalResult> retrieveForTesting(Map<String, String> payload) {
 		String query = payload.get("query");
 		// 如果 Python 脚本没传 topK，默认取 5
-		int topK = payload.containsKey("topK") ? Integer.parseInt(payload.get("topK")) : 5;
+		int topK = payload.containsKey("topK") ? Integer.parseInt(payload.get("topK")) : DEFAULT_RETRIEVAL_TOP_K;
 
 		// 1. 执行向量检索
 		List<Document> documents = store.similaritySearch(

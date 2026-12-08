@@ -42,6 +42,9 @@ public class RerankService {
 
     private static final int READ_TIMEOUT_MILLIS = 20_000;
 
+    /** 日志中单条文档预览的最大字符数 */
+    private static final int LOG_PREVIEW_LENGTH = 100;
+
     private final String apiKey;
     private final String rerankModel;
     private final RestTemplate restTemplate;
@@ -104,7 +107,7 @@ public class RerankService {
             for (int i = 0; i < results.size(); i++) {
                 RerankResult r = results.get(i);
                 String textPreview = r.getDocument().getText();
-                textPreview = textPreview.substring(0, Math.min(100, textPreview.length()));
+                textPreview = textPreview.substring(0, Math.min(LOG_PREVIEW_LENGTH, textPreview.length()));
                 logger.debug("Rank {}: score={}, text={}", i + 1, r.getRelevanceScore(), textPreview);
             }
 

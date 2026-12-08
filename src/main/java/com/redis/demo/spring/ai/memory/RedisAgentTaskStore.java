@@ -20,6 +20,7 @@ public class RedisAgentTaskStore implements AgentTaskStore {
 
     private static final Logger logger = LoggerFactory.getLogger(RedisAgentTaskStore.class);
     private static final Duration TTL = Duration.ofDays(7);
+    private static final String KEY_PREFIX = "rag:agent:task:";
 
     private final StringRedisTemplate redis;
     private final ObjectMapper mapper = JsonMapper.builder().build();
@@ -56,6 +57,6 @@ public class RedisAgentTaskStore implements AgentTaskStore {
     }
 
     private String key(String traceId) {
-        return "rag:agent:task:" + traceId;
+        return KEY_PREFIX + traceId;
     }
 }

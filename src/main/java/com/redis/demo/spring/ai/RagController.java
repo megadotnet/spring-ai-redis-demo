@@ -25,6 +25,9 @@ import org.springframework.web.bind.annotation.ResponseBody;
 @Controller
 public class RagController {
 
+	/** /chat/{chatId} 异步链路的业务超时：必须小于 spring.mvc.async.request-timeout(90s)、大于上游 HTTP 读取超时(60s) */
+	private static final long REQUEST_TIMEOUT_SECONDS = 65;
+
 	private final RagService ragService;
 	private final Bm25AdminService bm25AdminService;
 	private final ConversationHistoryService conversationHistoryService;
@@ -59,7 +62,7 @@ public class RagController {
 				// 3. 设置 Java 层面的超时 (JDK 9+ 支持 orTimeout)
 				// 必须小于 spring.mvc.async.request-timeout(90s)、大于上游 HTTP 读取超时(60s)，
 				// 否则容器会先抛 AsyncRequestTimeoutException（对外表现为 503），这里的友好错误信息永远回不到前端
-				.orTimeout(65, TimeUnit.SECONDS)
+				.orTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
 
 				// 4. 成功时的处理
 				.thenApply(generation -> {

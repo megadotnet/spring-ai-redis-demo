@@ -14,6 +14,9 @@ public class MarkdownProcessor {
     private static final String DEFAULT_DELIMITER = "\n!?;。；！？";
     private static final String CHUNK_TYPE_TABLE = "table";
 
+    /** 表格至少包含表头 + 1 行数据才按行拆分，否则整体硬切 */
+    private static final int MIN_TABLE_ROWS = 2;
+
     // 正则表达式模式常量
     // 标准Markdown表格模式
     private static final String BORDER_TABLE_REGEX = "(?:\\n|^)(?:\\|.*?\\|.*?\\|.*?\\n)(?:\\|(?:\\s*[:-]+[-| :]*\\s*)\\|.*?\\n)(?:\\|.*?\\|.*?\\|.*?\\n)+";
@@ -230,7 +233,7 @@ public class MarkdownProcessor {
      */
     private List<TextChunk> splitOversizeTable(String markdownTable, String htmlTable) {
         List<String[]> tableData = parseMarkdownTable(markdownTable);
-        if (tableData.size() < 2) {
+        if (tableData.size() < MIN_TABLE_ROWS) {
             return hardSplitChunks(htmlTable, CHUNK_TYPE_TABLE);
         }
 

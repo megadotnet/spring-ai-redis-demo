@@ -23,6 +23,9 @@ import io.milvus.param.collection.GetCollectionStatisticsParam;
 public class MilvusDocumentCountProvider implements DocumentCountProvider {
     
     private static final Logger logger = LoggerFactory.getLogger(MilvusDocumentCountProvider.class);
+
+    /** Flush 为异步操作，统计前等待数据落盘的毫秒数 */
+    private static final long FLUSH_WAIT_MILLIS = 2000;
     
     private final VectorStore vectorStore;
     private final MilvusServiceClient milvusClient;
@@ -59,8 +62,8 @@ public class MilvusDocumentCountProvider implements DocumentCountProvider {
 
         // Flush 是异步的，建议稍作等待或轮询状态
         try {
-            logger.debug("等待2秒以确保数据落盘");
-            Thread.sleep(2000);
+            logger.debug("等待{}ms以确保数据落盘", FLUSH_WAIT_MILLIS);
+            Thread.sleep(FLUSH_WAIT_MILLIS);
         } catch (InterruptedException e) {
             logger.warn("线程在等待期间被中断: {}", e.getMessage());
             Thread.currentThread().interrupt(); // 重新设置中断状态

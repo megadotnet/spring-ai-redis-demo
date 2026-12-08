@@ -23,6 +23,16 @@ public class HybridSearchService {
 
     private static final Logger logger = LoggerFactory.getLogger(HybridSearchService.class);
 
+    /** 日志中 query 预览的最大字符数 */
+    private static final int QUERY_LOG_PREVIEW_LENGTH = 50;
+
+    /** 召回候选数 = max(topK * RECALL_TOP_K_FACTOR, MIN_RECALL_TOP_K) */
+    private static final int RECALL_TOP_K_FACTOR = 2;
+    private static final int MIN_RECALL_TOP_K = 20;
+
+    /** 纯向量路结果的伪分数衰减步长（仅写入 metadata，不参与 RRF 排序） */
+    private static final float VECTOR_SCORE_DECAY_STEP = 0.01f;
+
     private final VectorStore vectorStore;
     private final BM25SearchService bm25SearchService;
 
@@ -56,10 +66,10 @@ public class HybridSearchService {
      */
     public List<Document> hybridSearch(String query, int topK) {
         logger.info("Executing hybrid search for query: '{}', topK: {}",
-                query.substring(0, Math.min(50, query.length())), topK);
+                query.substring(0, Math.min(QUERY_LOG_PREVIEW_LENGTH, query.length())), topK);
 
         // 召回更多候选用于融合
-        int retrieveK = Math.max(topK * 2, 20);
+        int retrieveK = Math.max(topK * RECALL_TOP_K_FACTOR, MIN_RECALL_TOP_K);
 
         // 并行执行两种搜索
         CompletableFuture<List<RankedDoc>> vectorFuture = CompletableFuture
@@ -106,7 +116,7 @@ public class HybridSearchService {
                 Document doc = docs.get(i);
                 String docId = doc.getId() != null ? doc.getId() : String.valueOf(i);
                 // 向量搜索返回的文档按相似度排序，位置即为排名
-                rankedDocs.add(new RankedDoc(docId, doc, 1.0f - (i * 0.01f), i + 1));
+                rankedDocs.add(new RankedDoc(docId, doc, 1.0f - (i * VECTOR_SCORE_DECAY_STEP), i + 1));
             }
 
             logger.debug("Vector search returned {} results", rankedDocs.size());
