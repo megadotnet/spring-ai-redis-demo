@@ -129,8 +129,8 @@ spring-ai-redis-demo/
 | `service` | `DeepSeekOcrDocumentReader` | PDF → 页面 JPEG → SiliconFlow OCR → Markdown |
 | `service` | `Milvus/Redis DocumentCountProvider`、`VectorStoreStrategy*` | 集合计数与 VectorStore 差异屏蔽 |
 | `memory` | `ConversationMemory` / `RedisConversationMemory` | Redis List 短期记忆（裁剪 + TTL） |
-| `util` | `TokenLimitEnforcer` | 入库前 token 上限守卫与二次切分 |
-| `util` | `MarkdownProcessor` / `MarkdownElementExtractor` | Markdown 语义切块、表格抽取与 HTML 化 |
+| `util` | `TokenLimitEnforcer` | 入库前 token 上限守卫与边界感知二次切分（无 overlap，见 3.2） |
+| `util` | `MarkdownProcessor` / `MarkdownElementExtractor` | Markdown 结构化切块（Document/Structure-Based）、表格抽取/HTML 化/按行拆表 |
 | `util` | `OllamaRestClientFactory` | 显式接管 OllamaApi 内部 RestClient 超时 |
 | `util` | `FileDownloader` | 数据源下载（arXiv → 临时 `.pdf`） |
 
@@ -188,16 +188,46 @@ PDF → PDFBox 逐页渲染（100 DPI, RGB）→ JPEG 压缩（quality 0.9）→
       model=deepseek-ai/DeepSeek-OCR，prompt="Convert the document to markdown."
       content=[image_url(data:image/jpeg;base64,...), text(OCR_PROMPT)]，max_tokens=4096
     → 按 pageIndex 排序合并（失败页插入 "[Page N OCR failed]"，页间 "\n\n---\n\n"）
-    → MarkdownProcessor.processMarkdown 切块（chunkTokenNum/delimiter/separateTables）
-      每个 chunk 写入 metadata: chunk_type / start_line / end_line
+    → 切块算法二选一（见 3.2）：
+        markdown=MarkdownProcessor.processMarkdown（chunkTokenNum=800/delimiter/separateTables）
+          每个 chunk 写入 metadata: chunk_type / start_line / end_line
+        token=TokenTextSplitter（defaultChunkSize=1000/minChunkSizeChars=400/断句边界）
     → 同时把整篇 Markdown 落盘 ocr-output/<原名>.md（即仓库里 beers-*.md 的来源）
 ```
 
-切块算法由 `chunking.algorithm` 二选一：`markdown`（当前默认，`MarkdownProcessor`）或 `token`（`TokenTextSplitter`，参数 `chunking.defaultChunkSize=1000`、`minChunkSizeChars=400`、`minChunkLengthToEmbed=5`、`maxNumChunks=10000`、`keepSeparator=true`，断句边界 `. 。 ! ？ ; \n`）。
+切块算法由 `chunking.algorithm` 二选一，**仅作用于 PDF（OCR 后）分支**：`markdown`（当前默认，`MarkdownProcessor`）或 `token`（`TokenTextSplitter`，参数 `chunking.defaultChunkSize=1000`、`minChunkSizeChars=400`、`minChunkLengthToEmbed=5`、`maxNumChunks=10000`、`keepSeparator=true`，断句边界 `. 。 ! ？ ; \n`）。DOCX 仅按段落/表格拆分、JSON 不切块，两者都只经过出口守卫。
 
 **token 上限守卫**（架构上的关键防线）：`TokenCountBatchingStrategy` 用 jtokkit CL100K_BASE 计数，单文档阈值 `8191*(1-0.1)=7372`，超限会在向量化前直接抛 `IllegalArgumentException` 打断启动。`TokenLimitEnforcer` 以同一计数口径把超过 `SAFE_TOKEN_LIMIT=6000` 的文档再切一遍（优先落在 `\n!?;。；！？` 边界，退化时二分定位硬切），并给每片写 `split_total` / `split_part`。因此 `chunking.markdown.chunkTokenNum` 必须显著小于 7372（当前 800）。
 
-### 3.2 Native 问答链路
+### 3.2 分块策略矩阵（对照 RAG 九大分块策略）
+
+工程在 ingest 侧只有三条切块路径，出口统一经 `TokenLimitEnforcer`：
+
+| 输入 | 解析产物 | 是否切块 | 切块入口与参数 |
+|------|----------|----------|----------------|
+| `.pdf` | `DeepSeekOcrDocumentReader` 把整篇 OCR Markdown 作为 1 个 `Document`（页间 `\n\n---\n\n`） | 是，二选一 | `chunking.algorithm=markdown` → `MarkdownProcessor(chunkTokenNum=800, delimiter, separateTables=true)`；`token` → `TokenTextSplitter(defaultChunkSize=1000, minChunkSizeChars=400, minChunkLengthToEmbed=5, maxNumChunks=10000, keepSeparator=true, 断句字符 . 。 ! ？ ; \n)`，入口 `HybridDocumentService.loadDocDirect` |
+| `.docx` | `RAGFlowDocxParser`：每段落一个 `Document`（`style` / `type=paragraph`），每张表一个 `Document`（`type=table`） | 否（仅段落/表格级拆分） | 不经过 `MarkdownProcessor` / `TokenTextSplitter`，只靠出口守卫兜底 |
+| 其他（gz/zip/json） | `JsonReader(resource, KEYS{name,abv,ibu,description})` | 否 | — |
+
+出口统一 `TokenLimitEnforcer.enforceTokenLimit`（`SAFE_TOKEN_LIMIT=6000`，jtokkit CL100K_BASE 与 `TokenCountBatchingStrategy` 同口径）：超过 6000 token 的文档按 `\n!?;。；！？` 边界贪心切分后写入 `split_total` / `split_part`。
+
+九大策略逐项对照：
+
+| # | 策略（文章） | 工程状态 | 实现位置 / 参数 | 与文章描述的差异 |
+|---|--------------|----------|-----------------|------------------|
+| 1 | Fixed-Size Chunking（固定大小 + 滑动窗口） | ❌ 未实现 | `TokenTextSplitter`（token 预算 1000）与 `MarkdownProcessor`（800）都是按预算的固定尺寸切块；`TokenLimitEnforcer.splitToTokenLimit` 为无重叠贪心打包 | 全仓无 `overlap` / 滑动窗口参数，相邻块重叠为 0；`TokenTextSplitter` 有 `minChunkSizeChars=400` 防碎片，但不会回带上一块尾部 |
+| 2 | Sentence-Based Chunking（基于句子） | ⚠️ 近似实现（无独立句子切分器） | `HybridDocumentService.getTokenTextSplitter()` 传入断句字符表 `. 。 ! ？ ; \n`；`TokenLimitEnforcer.splitToTokenLimit` 用后顾断言 `(?<=[\n!?;。；！？])` 在句读后下刀并贪心打包到 `maxTokens`；`MarkdownProcessor` 的 `text_block` 以段落为界 | 未使用 spaCy/NLTK 或独立句子正则切分器，也没有“句子列表 → 按 `max_size` 打包”的显式两级结构；句子完整只是切分优先级 |
+| 3 | Recursive Character Chunking（递归字符切分） | ❌ 未实现（仅有限单层优先级） | `MarkdownProcessor.splitContent` → `TokenLimitEnforcer.splitToTokenLimit`（一级：边界字符集切分 + 按 token 打包）；单个边界片段仍超限 → `hardCut`（二分定位最大不超限右端点 + `lastNaturalBoundary` 回找 `\n`/空格/tab） | 没有 `\n\n → \n → . → 。` 的递归分隔符降级链，也没有 `RecursiveCharacterTextSplitter` 等价实现 |
+| 4 | Semantic Chunking（语义分块） | ❌ 未实现 | — | 无句子 embedding 与相邻余弦相似度阈值逻辑；`MarkdownElementExtractor.getSemanticBoundaries()` 虽以 semantic 命名，但只返回 Markdown 结构正则（段落/标题/代码/引用/列表）且**未被任何代码调用** |
+| 5 | Proposition / Agentic Chunking（命题/智能体分块） | ❌ 未实现 | — | ingest 阶段不调用 LLM 做原子事实分解；`AgentRuntimeService` / `RuleBasedQueryPlanner` 只作用于查询期 |
+| 6 | Parent-Child Chunking（父子分块） | ❌ 未实现 | — | 切块产物是扁平 `Document`，仅写 `chunk_type` / `start_line` / `end_line`，无 Parent 存储、无命中回传父块逻辑；`TextChunk.associatedImages` 也未写入 metadata |
+| 7 | Late Chunking（晚期分块） | ❌ 未实现 | `RagDataLoader.run`：`readDocumentsFromResource`（切块）→ `vectorStore.add`（逐块 embedding） | 顺序是“先切块、后逐块 embed”，而非“先全文长上下文 embedding、再按 span 平均池化” |
+| 8 | Document / Structure-Based（基于文档结构） | ✅ 已实现（核心默认路径） | `MarkdownElementExtractor.extractElements`：`^#{1,6}\s+`→`header`、围栏代码块→`code_block`、`-*+`/`1.`→`list_block`、`>`→`blockquote`、其余→`text_block`；`MarkdownProcessor.processMarkdown` 先抽表再按元素切块（≤800 token 原样成块，超限交给分隔符切分），写 `chunk_type` / `start_line` / `end_line`；`chunking.markdown.separateTables=true` 把表格拆成独立 `chunk_type=table` 块；DOCX `RAGFlowDocxParser` 按段落 + 样式（`style` metadata）与表格切分 | 默认 `chunking.markdown.delimiter=\n!?;。；！？` 不含反引号，`getDelimiters` 返回空串，因此 `extractElements` 的自定义分隔符分支不会触发，实际始终走结构元素分支；`delimiter` 只在超限元素/表格二次切分时作为边界字符集生效 |
+| 9 | Modality / AST-Based（模态或代码 AST） | ⚠️ 部分实现（表格专用，无代码 AST） | 表格：三种正则（标准/无边框/HTML）抽取 → HTML 化；超大表 `splitOversizeTable` 按数据行分组且**每组重复表头 `<th>`**，单行仍超限或行数 `< MIN_TABLE_ROWS(2)` 时 `hardSplitChunks` 兜底；DOCX 表格独立成 `type=table` Document，宽表（≥4 列）按行 `;` 拼接、窄表 `\n` 拼接；代码：仅作为 Markdown `code_block` 整体保留 | 无语言感知切分（不按函数/类/AST 边界）；`ImageExtractor` / `ImageAssociator` / `MarkdownUrlReader` 与 `TextChunk.associatedImages` 已存在于 `util` 及单测，但未接入生产链路，图片模态未参与切块 |
+
+结论：**已实现的是第 8 项（结构分块）与第 9 项的表格分支；第 2 项以“断句边界 + token 打包”近似覆盖；第 1/3/4/5/6/7 项与代码 AST 均未实现。** 参数上 `chunking.markdown.chunkTokenNum=800` 以 jtokkit 真实 token 计，必须远小于 `TokenCountBatchingStrategy` 阈值 7372，当前配置与 3.1 的守卫口径一致。
+
+### 3.3 Native 问答链路
 
 ```
 前端 POST /chat/{chatId}  body {prompt}
@@ -220,7 +250,7 @@ PDF → PDFBox 逐页渲染（100 DPI, RGB）→ JPEG 压缩（quality 0.9）→
 
 特征：单轮、无规划、无引用校验，检索内容以纯文本拼进系统提示；失败/超时不写历史。
 
-### 3.3 Agentic 问答链路
+### 3.4 Agentic 问答链路
 
 `AgentRuntimeService.run()` 是唯一的流程控制器，常量即硬边界：
 `MAX_TOOL_CALLS=3`、`DEFAULT_TOP_K=5`、`MAX_TOP_K=20`、`MAX_CONTEXT_CHARS=12000`。
@@ -251,7 +281,7 @@ PDF → PDFBox 逐页渲染（100 DPI, RGB）→ JPEG 压缩（quality 0.9）→
 
 规划规则（`RuleBasedQueryPlanner`）：空/空白 → 澄清；否则按 `并且|同时|另外|以及|；|\?` 切分、`trim`、过滤空白、`limit(3)`；切分为空则退回整句。
 
-### 3.4 混合检索与 RRF 融合
+### 3.5 混合检索与 RRF 融合
 
 ```
 hybridSearch(query, topK):
@@ -275,7 +305,7 @@ hybridSearch(query, topK):
 - `searchBM25`：`!bm25SearchService.isIndexBuilt()` 时**静默跳过**（只 WARN），异常同样返回空列表——这就是"BM25 悄悄退化成纯向量"现象的源头，需靠 `GET /admin/bm25/status` 定位。
 - 两路 id 不一致时（例如 BM25 索引从 Redis 恢复后）会分裂成两个融合桶，导致同一文档分数被摊薄。
 
-### 3.5 会话记忆链路
+### 3.6 会话记忆链路
 
 两条通道写入的是**同一个 Redis 结构**，因此同一会话 ID 来回切换历史不丢。
 
@@ -294,7 +324,7 @@ hybridSearch(query, topK):
 
 `RedisConversationMemory` 自身声明了安全缺口：key 仅含 sessionId，未绑定租户/用户，生产前必须改为 `rag:session:{tenantId}:{userId}:{sessionId}` 并校验调用者权限。
 
-### 3.6 BM25 持久化与运维链路
+### 3.7 BM25 持久化与运维链路
 
 ```
 写入（indexDocumentsInternal(persistToRedis=true)）
@@ -317,7 +347,7 @@ hybridSearch(query, topK):
       → indexForBM25 → 返回 Bm25RebuildResponse；失败转 500（不抛栈到 HTTP 层）
 ```
 
-### 3.7 评测数据流
+### 3.8 评测数据流
 
 **Python 侧（`DeepEvalSpringAIRAG/`）**——两种入口并存：
 
@@ -348,7 +378,7 @@ src/agent_client.py（端到端 Agent 评估入口）
 
 **Java 侧（LLM-as-a-Judge 回归）**：`FaithfulnessEvaluationTest` / `CorrectnessEvaluationTest` / `RagEvaluationTest` 三个 `@SpringBootTest`，均由 `@EnabledIfEnvironmentVariable(named="SILICONFLOW_KEY")` 门控、加载 `application-evaluation.properties`（judge 模型 `THUDM/GLM-Z1-9B-0414`，阈值 relevance 0.7 / factuality 0.8），逐条读 `src/test/resources/test-data/*.json` 打分，断言"至少 70% 判定正确"。`FaithfulnessEvaluationTest` 还包含区分能力测试（同一 case 的 faithful 分数必须 > unfaithful）。
 
-### 3.8 超时层级（跨层约束，改动前必读）
+### 3.9 超时层级（跨层约束，改动前必读）
 
 ```
 上游 HTTP 读取 60s  <  RagController orTimeout 65s  <  spring.mvc.async.request-timeout 90s
@@ -420,9 +450,10 @@ src/agent_client.py（端到端 Agent 评估入口）
 | `fusion_score` | `HybridSearchService.rrfFusion` | `EvidenceMapper` 分数候选第 4 位 | RRF 总分 |
 | `sources` | `rrfFusion`（`["vector","bm25"]`） | 调试/日志 | 命中通道 |
 | `rerank_score` / `score` / `distance` | Spring AI VectorStore / rerank（当前未显式写 `rerank_score`） | `EvidenceMapper` 分数候选 1..3 位 | 按此顺序取首个可解析值 |
-| `chunk_type` / `start_line` / `end_line` | `HybridDocumentService`（Markdown 切块） | 检索结果透传 | 表格块 type=`table` |
+| `chunk_type` / `start_line` / `end_line` | `HybridDocumentService`（仅 `chunking.algorithm=markdown` 时） | 检索结果透传 | 取值为 `header`/`code_block`/`list_block`/`blockquote`/`text_block`/`table` |
+| `style` | `RAGFlowDocxParser`（DOCX 段落） | 日志 | DOCX 段落样式名 |
 | `split_total` / `split_part` | `TokenLimitEnforcer` 二次切分 | 溯源用 | 1-based |
-| `type` | `pdf-ocr` / `table` | 日志 | — |
+| `type` | `pdf-ocr` / `paragraph` / `table` | 日志 | — |
 | `ocr_model` | `DeepSeekOcrDocumentReader` | 日志 | — |
 
 `EvidenceMapper` 的分数取值顺序：`rerank_score` → `score` → `distance` → `fusion_score`，逐个尝试 `Number` 或字符串解析，全部失败则 `score=null`。
@@ -580,7 +611,7 @@ pom.xml 属性：node.version=v18.16.0、npm.version=9.5.1、frontend-maven-plug
 | 遗留 Pinecone 键 | `spring.ai.vectorstore.pinecone.dimension=1024`、`index-name=paper_collection_vpdf`（被 `RagConfiguration` 当作索引名/维度来源） |
 | 召回与精排 | `topk=10`、`rerank.enabled=true`、`rerank.model=BAAI/bge-reranker-v2-m3`、`rerank.topN=5` |
 | 混合检索 | `hybrid.search.enabled=true`、`rrf.k=60`、`dense.weight=0.7`、`sparse.weight=0.3`、`collection-name` |
-| 切块 | `chunking.algorithm=markdown`、`chunking.markdown.chunkTokenNum=800`、`delimiter=\n!?;\u3002\uFF1B\uFF01\uFF1F`、`separateTables=true`；token 算法参数 `defaultChunkSize=1000` 等 |
+| 切块（仅作用于 PDF 分支，详见 3.2） | `chunking.algorithm=markdown`；markdown 参数 `chunking.markdown.chunkTokenNum=800`、`delimiter=\n!?;\u3002\uFF1B\uFF01\uFF1F`、`separateTables=true`；token 算法参数 `chunking.defaultChunkSize=1000`、`minChunkSizeChars=400`、`minChunkLengthToEmbed=5`、`maxNumChunks=10000`、`keepSeparator=true`（代码 `@Value` 默认 800/350，配置文件覆盖为 1000/400） |
 | OCR | `deepseek-ocr.enabled=true`、`deepseek-ocr.model=deepseek-ai/DeepSeek-OCR` |
 | Redis | `spring.data.redis.host=${REDIS_HOST:localhost}`、`port=${REDIS_PORT:6379}`、`password=${REDIS_PASSWORD:}`、`ssl.enabled=false` |
 | 异步超时 | `spring.mvc.async.request-timeout=90000` |
@@ -631,6 +662,8 @@ API Key 优先级（`ChatModelConfiguration` 嵌套占位符）：`SILICONFLOW_K
 11. **部署脚本假设 Maven wrapper**：`Dockerfile` 执行 `./mvnw verify`，但仓库根目录没有 `mvnw`；同时容器基础镜像 JDK 21 与 `pom.xml` 的 `java.version=17` 并存（编译目标 17、运行 21）。
 12. **`application.properties` 编码不一致**：文件内多条中文注释呈双重编码乱码（与 `.properties` 按 ISO-8859-1 读取的规则混写），新增中文配置值仍需用 `\uXXXX` 转义（如 `chunking.markdown.delimiter`）。
 13. **安全**：`SSLUtil.trustAllCertificates()` + `permissive.ssl=true` + `FileDownloader` 内 trust-all TrustManager/HostnameVerifier，仅限开发；`rag:session:{sessionId}` 未绑定租户/用户，存在跨会话读取风险（代码注释已自述）。
+14. **切块策略缺口（对照 RAG 九大策略，详见 3.2）**：当前仅实现 Document/Structure-Based（Markdown 元素 + DOCX 段落/样式）与表格专用切分，Sentence 仅以断句边界近似；**全链路无 overlap**（`TokenTextSplitter` 与 `TokenLimitEnforcer` 均无滑动窗口），无递归分隔符优先级、无语义/命题/父子/晚期分块，代码仅作为 `code_block` 整体保留、无 AST 切分；`MarkdownElementExtractor.getSemanticBoundaries()` 是未被调用的死代码，`ImageExtractor`/`ImageAssociator` 与 `TextChunk.associatedImages` 未接入生产链路，图片模态不参与切块。
+15. **DOCX 未做 token 级切块且注释口径漂移**：DOCX 分支只按段落与整表生成 `Document`，不经过 `MarkdownProcessor`/`TokenTextSplitter`，超长段落仅靠出口 `TokenLimitEnforcer` 二次硬切（产生 `split_part` 碎片、丢失章节上下文）；`DeepSeekOcrDocumentReader` 注释仍称后续由 `TokenTextSplitter` 分块，与实际默认 `chunking.algorithm=markdown` 不符。
 
 ---
 
@@ -682,6 +715,7 @@ API Key 优先级（`ChatModelConfiguration` 嵌套占位符）：`SILICONFLOW_K
 6. **收敛配置与代码**：让 `metric-type`/`index-type`/`port` 真正读取配置（或删掉无效键），移除 `pinecone.*` 遗留耦合，README 与 `pom.xml` 对齐前端构建方式，补 `mvnw`。
 7. **评测口径统一**：以 `agent_client.run_agent` 为主入口评端到端答案质量，`/retrieve` 只用于检索指标；为 ID 命中率提供人工确认的 golden expected ids；把 DeepEval 与 Java judge 的模型/阈值统一到同一份配置。
 8. **安全边界**：会话 key 绑定租户/用户并校验权限；关闭 trust-all SSL（改为可控 trustStore）；`/admin/*` 加鉴权。
+9. **补齐分块策略**：先为 `TokenLimitEnforcer`/`MarkdownProcessor` 增加可配置 `overlap`（滑动窗口）并把分隔符降级做成显式优先级链（对标 Recursive Character）；再让 DOCX 复用同一 token 切块入口并保留 Parent 段落结构以支持 Parent-Child 回传；语义/晚期分块可按需在 embedding 服务侧扩展。
 
 ---
 
