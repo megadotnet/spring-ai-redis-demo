@@ -16,8 +16,8 @@
 |------|------|------|----------|
 | 后端应用 | `src/main/java/com/redis/demo/spring/ai/` | REST 服务、检索编排、Agent Runtime、数据摄取 | Spring Boot 4.2.0 + Spring AI 2.1.0 |
 | 前端 | `frontend/src/` | 通道选择、对话界面、证据面板 | React 18（CRA）+ React Bootstrap |
-| 评测（Python） | `DeepEvalSpringAIRAG/` | 检索质量离线评估、Agent 端到端评估驱动 | DeepEval + pymilvus + SiliconFlow |
-| 评测（Java） | `src/test/java/.../evaluation/` | LLM-as-a-Judge 忠实性/正确性回归 | SpringBootTest + SiliconFlow judge 模型 |
+| 评测（Python） | `DeepEvalSpringAIRAG/` | 检索侧 ContextualRecall / ID 集合召回；Agent 端到端上下文召回、忠实性、正确性、引用与轨迹指标 | DeepEval + pymilvus + SiliconFlow |
+| 评测（Java） | `src/test/java/.../evaluation/` | LLM-as-a-Judge 忠实性/正确性/相关性回归 | SpringBootTest + SiliconFlow judge 模型 |
 | 部署 | `Dockerfile`、`docker-compose.yml` | Milvus 单机三件套 + Redis + 应用 | Docker Compose |
 
 ---
@@ -75,7 +75,7 @@ spring-ai-redis-demo/
    GET/POST /admin/bm25/*                                  │
              │                                            ▼
              ▼                                  AgentRuntimeService  ◄── 控制流中枢
-        RagService                                  │  硬上限：工具 3 次 / topK 1..20 /
+        RagService                                  │  硬上限：工具 4 次 / topK 1..20 /
         （检索→生成，无规划无校验）                    │  上下文 12000 字符
              │                                      ├── QueryPlanner (RuleBasedQueryPlanner)
              │                                      ├── RetrievalTool (Hybrid | VectorOnly)
@@ -252,8 +252,8 @@ PDF → PDFBox 逐页渲染（100 DPI, RGB）→ JPEG 压缩（quality 0.9）→
 
 ### 3.4 Agentic 问答链路
 
-`AgentRuntimeService.run()` 是唯一的流程控制器，常量即硬边界：
-`MAX_TOOL_CALLS=3`、`DEFAULT_TOP_K=5`、`MAX_TOP_K=20`、`MAX_CONTEXT_CHARS=12000`。
+`AgentRuntimeService.run()` 是唯一的流程控制器，预算集中在 `AgentLimits`（`agent.limits.*`）：
+`max-tool-calls=4`、`max-initial-queries=3`、`max-supplemental-queries=1`、`max-top-k=20`、`max-evidence=12`、`max-context-characters=12000`、`total-timeout=55s`；缺省时由 `AgentLimits` 内部默认值回退，`DEFAULT_TOP_K=10`。
 
 ```
 ① 入参校验    question 为空 → 抛 IllegalArgumentException("question is required")
@@ -262,7 +262,7 @@ PDF → PDFBox 逐页渲染（100 DPI, RGB）→ JPEG 压缩（quality 0.9）→
               ⚠ 当前仅用于日志，未拼入 prompt（MVP 刻意隔离未筛选的历史）
 ④ 规划        planner.plan(question) → QueryPlan
               needsClarification → 立即返回 {answer=澄清文案, evidence=[], plan=["clarify"], grounded=false}
-⑤ topK 收敛   request.topK() == null ? 5 : clamp(1, .., 20)
+⑤ topK 收敛   request.topK() == null ? 10 : clamp(1, .., 20)
 ⑥ 检索循环    queries = plan.retrievalQueries().limit(3)
               每个 query：steps += "hybrid_retrieve"
                 retrievalTool.retrieve(query, topK) → List<Evidence> 累加
@@ -276,7 +276,8 @@ PDF → PDFBox 逐页渲染（100 DPI, RGB）→ JPEG 压缩（quality 0.9）→
               不通过 → answer 替换为降级文案 + steps += "grounding_check_failed"
                      （MVP 只做透明降级，不做二次修正/重检索）
 ⑪ 落库        saveTurns(sessionId, question, answer)：sessionId 为空则跳过；写失败只 warn
-⑫ 响应        AgentChatResponse(traceId, answer, evidence, plan, grounded)
+⑫ 响应        AgentChatResponse(traceId, answer, evidence, steps, status, grounded)
+              status ∈ COMPLETE / COMPLETE_REPAIRED / ABSTAINED / ERROR
 ```
 
 规划规则（`RuleBasedQueryPlanner`）：空/空白 → 澄清；否则按 `并且|同时|另外|以及|；|\?` 切分、`trim`、过滤空白、`limit(3)`；切分为空则退回整句。
@@ -349,36 +350,79 @@ hybridSearch(query, topK):
 
 ### 3.8 评测数据流
 
-**Python 侧（`DeepEvalSpringAIRAG/`）**——两种入口并存：
+**Python 侧（`DeepEvalSpringAIRAG/`）**——两条实际入口，旧脚本不参与主链路：
 
 ```
-src/main.py（结构化实现）
+入口 A：src/main.py —— 检索侧离线评估（不调用 Agent）
   get_config()（SILICONFLOW_KEY 必需）
   → SiliconFlowLLM(Qwen/Qwen2.5-7B-Instruct) + SiliconFlowBGEEmbedding(BAAI/bge-large-en-v1.5)
   → MilvusService.fetch_docs(limit=50)：MilvusClient.query(filter='doc_id != ""',
         output_fields=["content","doc_id"]) → {doc_id: content}
-  → Evaluator.generate_goldens：随机采样 25 个 context，Synthesizer
-        .generate_goldens_from_contexts(max_goldens_per_context=1, include_expected_output=True)
-        → 截断至 25；优先从 rag_test_dataset.json 缓存加载
+  → Evaluator.generate_goldens：优先加载 rag_test_dataset.json 缓存；否则随机采样
+        25 个 context，Synthesizer.generate_goldens_from_contexts(
+        max_goldens_per_context=1, include_expected_output=True) → 截断至 25
   → Evaluator.save_dataset → rag_test_dataset.json
-  → Evaluator.run_evaluation：逐条 POST /retrieve {query, topK}
-        → LLMTestCase(input, actual_output=" ".join(retrieved), expected_output, retrieval_context)
+  → Evaluator.run_evaluation：逐条 POST /retrieve {query, topK=5}
+        → LLMTestCase(input=question, actual_output=" ".join(retrieved),
+                      expected_output, retrieval_context=retrieved)
         → ContextualRecallMetric(threshold=0.7) → evaluate()
         → evaluation_report.json {total_test_cases, average_context_recall,
                                   average_id_hit_rate, individual_results[]}
-1_generate_testset.py：同流程的单文件早期版本（硬编码 MILVUS_URI=10.1.1.234）
+  （1_generate_testset.py 为同流程早期单文件版本：evaluate_id_hit_rate 对空 expected
+    返回 0.0，且固定传 expected_doc_ids=[]）
 
-src/agent_client.py（端到端 Agent 评估入口）
-  run_agent(base_url, session_id, question, top_k=8) → POST /api/agent/chat（timeout 90s）
-  → {input, actual_output=answer, retrieval_context=[evidence.content],
-     evidence_ids=[evidence.documentId], trace_id, plan, grounded}
-  用途分层：检索质量 ContextualRecall/Precision、答案质量 Faithfulness/Correctness、
-            引用质量 grounding、Agent 执行质量（任务完成度、重复检索、降级行为）
+入口 B：src/run_agent_eval.py —— Agent 端到端评估
+  get_config() → AgentClient(src/services/agent_client.py) + SiliconFlowLLM 作 judge
+  → 逐条读 datasets/agent_golden.jsonl（id / input / expected_output /
+        expected_document_ids / expected_tools / max_tool_calls；expected_tools 当前未使用）
+  → POST /api/agent/chat {sessionId="eval-{id}", question, topK=8}（timeout 90s）
+  → AgentClient 解析 answer / retrieval_context([evidence.content]) /
+        evidence_ids / trace_id / status / grounded
+  → AgentEvaluator.evaluate_case：同一条 LLMTestCase(actual_output=answer,
+        expected_output, retrieval_context) 依次测量
+        ContextualRecall(0.70) / Faithfulness(0.75) / GEval Correctness(0.75)
+  → AgentEvaluator.citation_metrics：正则 \[证据\s+([^\]\s]+)\] 抽引用 ID，
+        计算 citation_precision / evidence_hit_recall / invalid_citations
+  → GET /api/agent/tasks/{traceId}（timeout 10s）→ evaluate_trajectory：
+        tool_calls / tool_call_budget_passed / tool_failure_count /
+        duplicate_query_count / task_status（取自 finalStatus）
+  → agent_evaluation_report.json：逐 case 数组（无全局汇总）
+
+src/services/retrieval_metrics.py：recall_at_k / reciprocal_rank / ndcg_at_k
+  已实现但无任何入口调用；datasets/retrieval_golden.jsonl 也未被加载
+src/agent_client.py（独立旧文件）：未被任何 Python 代码 import，仅 README 提及
 ```
 
-**Java 侧（LLM-as-a-Judge 回归）**：`FaithfulnessEvaluationTest` / `CorrectnessEvaluationTest` / `RagEvaluationTest` 三个 `@SpringBootTest`，均由 `@EnabledIfEnvironmentVariable(named="SILICONFLOW_KEY")` 门控、加载 `application-evaluation.properties`（judge 模型 `THUDM/GLM-Z1-9B-0414`，阈值 relevance 0.7 / factuality 0.8），逐条读 `src/test/resources/test-data/*.json` 打分，断言"至少 70% 判定正确"。`FaithfulnessEvaluationTest` 还包含区分能力测试（同一 case 的 faithful 分数必须 > unfaithful）。
+**Java 侧（LLM-as-a-Judge 回归）**：`FaithfulnessEvaluationTest` / `CorrectnessEvaluationTest` / `RagEvaluationTest` 三个 `@SpringBootTest`，均由 `@EnabledIfEnvironmentVariable(named="SILICONFLOW_KEY")` 门控、加载 `application-evaluation.properties`（judge 模型 `THUDM/GLM-Z1-9B-0414`，`temperature=0.0`，relevance 阈值 0.7 / factuality 阈值 0.8）。三者均用内联 prompt 让 judge 输出 0–10 分再归一化到 0–1（解析失败回退 0.5；忠实性额外按关键词回退 0.8 / 0.2）：
 
-### 3.9 超时层级（跨层约束，改动前必读）
+- `FaithfulnessEvaluationTest`：读 `faithfulness-test-cases.json`，对 faithfulness 分数 ≥0.8 判通过；三个测试分别断言忠实回答通过率 ≥0.7、不忠实回答拒绝率 ≥0.7、区分能力（同 case 的 faithful 分数 > unfaithful）≥0.7。
+- `CorrectnessEvaluationTest`：读 `correctness-test-cases.json`，`Correctness = 0.4 × Relevance + 0.6 × Faithfulness`；评估对象是数据集的 `expectedAnswer` 而非运行时答案；单例阈值 `0.4×0.7 + 0.6×0.8 = 0.76`，断言通过率 ≥0.7，另测断言平均正确性 ≥0.5。
+- `RagEvaluationTest`：读 `rag-test-cases.json`，调用 `RagService.retrieve(question)`（Native 链路）后仅用 YES/NO judge 判断回答是否切题，断言 `passCount > 0`；`expectedContext` / `expectedAnswer` 被加载但未使用。
+
+### 3.9 评估指标矩阵（对照 RAG 九大评估指标）
+
+按"检索侧（资料找得好不好）→ 生成侧（答案写得好不好）→ 端到端（人工兜底）"逐项对照。状态口径：**已实现** = 有可运行入口与指标产出；**部分实现** = 有近似指标或只覆盖部分评测对象；**未实现** = 代码/数据缺失或未接线。
+
+| # | 指标 | 环节 | 工程状态 | 实现位置与口径 | 阈值 / 断言 | 与文章定义差异 |
+|---|------|------|----------|----------------|-------------|----------------|
+| 1 | Context Precision | 检索 | 未实现 | 无 `ContextualPrecisionMetric`；`citation_precision` 仅统计答案中引用 ID 是否出现在 evidence 内 | — | 无 chunk 级相关性精确率，也无排名敏感的 AP 加权；引用精确率 ≠ Context Precision |
+| 2 | Context Recall | 检索 | 已实现 | `Evaluator.run_evaluation`（`src/main.py`，`/retrieve` top-5）与 `AgentEvaluator.evaluate_case`（`src/run_agent_eval.py`，Agent 检索上下文）均使用 `ContextualRecallMetric(include_reason=True)`，按 claims 可归因比例计算；`Evaluator.evaluate_id_hit_rate` 另做 ID 集合召回 | main 阈值 0.7；agent 阈值 0.70；goldens 25 条；只汇总平均分，无通过率断言 | 语义口径与文章一致（需要 ground truth）；main 入口把检索内容拼接当 `actual_output`，只评检索侧；ID 口径无 expected IDs 时返回 `None`，报告汇总回落为 0.0 |
+| 3 | Context Relevance | 检索 | 未实现 | 无句级相关性 / 信噪比指标 | — | 未覆盖"相关句数 ÷ 上下文总句数"及上下文压缩视角 |
+| 4 | Faithfulness | 生成 | 已实现（双轨） | Python：`AgentEvaluator.faithfulness = FaithfulnessMetric`（claim 级，对照 `retrieval_context`）；Java：`FaithfulnessEvaluationTest.evaluateFaithfulness` 内联 prompt 整体打分 | Python 阈值 0.75；Java 阈值 0.8，三个测试通过率/拒绝率/区分率均断言 ≥0.7；`temperature=0.0` | Python 与文章一致（无需 ground truth）；Java 是 0–10 整体判断，非 claims 拆分 + NLI |
+| 5 | Answer Relevance | 生成 | 部分实现 | Java：`CorrectnessEvaluationTest.evaluateRelevance`（0–10 judge，作为 Correctness 的 0.4 权重项）与 `RagEvaluationTest.evaluateRelevance`（YES/NO judge） | relevance 阈值 0.7；`RagEvaluationTest` 只断言 `passCount > 0`；`CorrectnessEvaluationTest` 随综合正确性断言 | 无 DeepEval `AnswerRelevancyMetric`，没有"反推问题 + embedding 余弦相似度"实现 |
+| 6 | Answer Correctness | 生成 | 部分实现 | Python：`AgentEvaluator.correctness = GEval`（输入 / 实际输出 / 期望输出 / 检索上下文）；Java：`CorrectnessEvaluationTest` 的 `0.4 × Relevance + 0.6 × Faithfulness` | Python 阈值 0.75；Java 单例阈值 0.76（0.4×0.7+0.6×0.8），通过率断言 ≥0.7、平均分断言 ≥0.5 | Python 是 LLM 整体判分，无"0.75 事实 F1 + 0.25 语义相似度"；Java 评的是数据集 `expectedAnswer` 而非运行时答案；两条轨道都需要参考答案 |
+| 7 | Hit Rate / Hit@k | 检索 | 部分实现（近似） | `Evaluator.evaluate_id_hit_rate` 计算 `len(expected ∩ retrieved) / len(expected)`（ID 集合召回）；`AgentEvaluator.citation_metrics.evidence_hit_recall` 同式 | 无阈值/断言；无 expected IDs 返回 `None`；无 `@k` 汇总 | 不是"top-k 是否至少命中一条"的布尔 Hit@k，也不按 k 截断；`retrieval_metrics.recall_at_k` 已写但未接线，`retrieval_golden.jsonl` 未加载 |
+| 8 | MRR | 检索 | 未实现（仅单条函数） | `src/services/retrieval_metrics.py.reciprocal_rank` 可算单 query 首个相关结果的倒数排名 | 无均值聚合、无断言、无入口调用 | 缺多 query 平均与排名汇总；需要相关性标注 |
+| 9 | Human Evaluation | 端到端 | 未实现 | 仅有自动 LLM-as-a-Judge（Python DeepEval + Java judge），无人工抽样、双人背靠背打分与一致性校验 | — | 缺少人工锚点；未覆盖 Correctness / Helpfulness / Grounding / Completeness 四维人工校准 |
+
+**工程自建指标（不在文章九项内）**：
+
+- 引用指标：`AgentEvaluator.citation_metrics` 从回答中按 `\[证据\s+([^\]\s]+)\]` 抽取引用 ID，产出 `citation_count`、`citation_precision`、`evidence_hit_recall`、`invalid_citations`；在线 `GroundingChecker` 只做引用 ID 合法性校验，与语义忠实性不是同一层。
+- 轨迹指标：`evaluate_trajectory` 读取 `GET /api/agent/tasks/{traceId}` 的 `events`，只统计 `toolName == "hybrid_retrieve"` 的事件，产出 `tool_calls`、`tool_call_budget_passed`（对照 golden `max_tool_calls`，当前为 4，与 `agent.limits.max-tool-calls=4` 一致）、`tool_failure_count`、`duplicate_query_count`（按 `queryHash` 去重）与 `task_status`（取自 `finalStatus`）。
+- 离线 IR 函数：`retrieval_metrics.py` 的 `recall_at_k`、`reciprocal_rank`、`ndcg_at_k` 目前只是工具函数，未进入任何评测入口。
+- 报告产物：Python 检索侧写 `evaluation_report.json`；Agent 端到端写 `agent_evaluation_report.json`（逐 case 数组，无汇总）；Java 侧只写日志 + JUnit 断言，不落盘。
+
+### 3.10 超时层级（跨层约束，改动前必读）
 
 ```
 上游 HTTP 读取 60s  <  RagController orTimeout 65s  <  spring.mvc.async.request-timeout 90s
@@ -389,7 +433,7 @@ src/agent_client.py（端到端 Agent 评估入口）
 
 不在该层级内的独立预算：
 
-> 注意：上面的 65s / 90s 两级只作用于 Native 的异步链路。`/api/agent/chat` 是同步端点，一轮可能发起 3 次检索 + 1 次生成 + 1 次 rerank，实际只受上游 HTTP 60s 读超时约束（DeepEval `agent_client.py` 因此把客户端超时设为 90s）。若要给 Agent 链路一个与 Native 对等的业务超时层，需要把它也改成 `CompletableFuture` 入口。
+> 注意：上面的 65s / 90s 两级只作用于 Native 的异步链路。`/api/agent/chat` 是同步端点，一轮可能发起至多 4 次检索（`agent.limits.max-tool-calls=4`）+ 1 次生成 + 1 次 rerank，实际只受上游 HTTP 60s 读超时约束（DeepEval `agent_client.py` 因此把客户端超时设为 90s）。若要给 Agent 链路一个与 Native 对等的业务超时层，需要把它也改成 `CompletableFuture` 入口。
 
 | 位置 | 连接 | 读取 | 理由 |
 |------|------|------|------|
@@ -411,7 +455,7 @@ src/agent_client.py（端到端 Agent 评估入口）
 | 类型 | 字段（顺序即 JSON 顺序） | 契约要点 |
 |------|--------------------------|----------|
 | `AgentChatRequest` | `sessionId, question, topK(Integer)` | `topK` 可空；Runtime 收敛到 1..20 |
-| `AgentChatResponse` | `traceId, answer, evidence(List)`, `plan(List<String>)`, `grounded(boolean)` | `plan` 是执行轨迹；`evidence` 只含**实际进入上下文**的证据 |
+| `AgentChatResponse` | `traceId, answer, evidence(List)`, `plan(List<String>)`, `status`, `grounded(boolean)` | `plan` 是执行轨迹；`status` 终态为 `COMPLETE` / `COMPLETE_REPAIRED` / `ABSTAINED` / `ERROR`（5 参兼容构造器按 `grounded` 推断 `COMPLETE` / `UNKNOWN`）；`evidence` 只含**实际进入上下文**的证据 |
 | `Evidence` | `documentId, content, source, page(Integer), retrievalSource, score(Double)` | `score` 可为 null；RRF/rerank 分不代表模型置信度 |
 | `RetrievalResult` | `id, content, score(Double), metadata(Map)` | 评测专用（`POST /retrieve`），由 `RagService.mapToResult` 从 metadata `distance` 取分 |
 | `ChatSession` | `chatId` | 字段名必须叫 `chatId`（前端按此读取），不能复用 `message` |
@@ -506,9 +550,13 @@ Spring AI 默认列布局：`id`、`content`、`metadata`、`embedding`；评测
 // correctness-test-cases.json：id / question / context / expectedAnswer / scenario
 // rag-test-cases.json：      id / question / expectedContext / expectedAnswer / scenario
 // DeepEvalSpringAIRAG/rag_test_dataset.json：DeepEval Golden（input / expected_output / context）
+// DeepEvalSpringAIRAG/datasets/agent_golden.jsonl（2 条）：
+//   id / input / expected_output / expected_document_ids / expected_tools / max_tool_calls
+// DeepEvalSpringAIRAG/datasets/retrieval_golden.jsonl（2 条）：
+//   id / query / relevant_chunk_ids（当前未被任何入口加载）
 ```
 
-三个测试集都围绕 TableRAG 论文（arXiv:2506.10380）构造，与 3.1 的数据源同一篇论文，形成"摄取语料 == 评测语料"的闭环。
+三个 Java 测试集都围绕 TableRAG 论文（arXiv:2506.10380）构造，与 3.1 的数据源同一篇论文，形成"摄取语料 == 评测语料"的闭环；`agent_golden.jsonl` 的 `expected_document_ids` 为 `chunk-12` / `chunk-18` 等示例 ID，需与实际入库 `doc_id` 对齐后 `evidence_hit_recall` 才有意义。
 
 ---
 
@@ -523,6 +571,7 @@ Spring AI 默认列布局：`id`、`content`、`metadata`、`embedding`；评测
 | `GET /chat/history/{chatId}` | RagController | — | `ConversationHistoryResponse` | 同步；空历史 200；Redis 失败 500 `{message}` |
 | `POST /api/agent/chat` | AgentChatController | `AgentChatRequest` | `AgentChatResponse` | **同步**返回（不包 `CompletableFuture`），因此不受 `spring.mvc.async.request-timeout` 约束，只有上游 HTTP 读超时兜底 |
 | `GET /api/agent/history/{sessionId}` | AgentChatController | — | `ConversationHistoryResponse` | 与 native 同构、共用服务 |
+| `GET /api/agent/tasks/{traceId}` | AgentTaskController | — | `AgentTaskState` | 返回 `traceId, sessionId, status, startedAt, updatedAt, events, finalStatus`；任务不存在 → 404；供 Agent 端到端评测读取轨迹（`run_agent_eval.py`） |
 | `POST /retrieve` | RagController | `{query, topK}`（字符串） | `[RetrievalResult]` | Python 评测专用；纯向量；`topK` 缺省 5 |
 | `GET /admin/bm25/status` | RagController | — | `Bm25StatusResponse` | 运维自检 |
 | `POST /admin/bm25/rebuild` | RagController | — | `Bm25RebuildResponse` | 失败 → 500 |
@@ -569,7 +618,7 @@ componentDidMount → start()
 | URL | `chat/{chatId}` | `api/agent/chat` |
 | 请求体 | `{prompt}` | `{sessionId, question, topK?}` |
 | 失败处理 | 直接抛出，由 `ChatWindow` try/catch 兜住 | **不抛异常**，返回 `{ok:false, status, message, error}` |
-| 响应字段 | `{message}` | `{traceId, answer, evidence, plan, grounded}` + 前端补齐 `message=answer` |
+| 响应字段 | `{message}` | `{traceId, answer, evidence, plan, status, grounded}` + 前端补齐 `message=answer`（前端当前未消费 `status`） |
 | 取消 | 不支持 | 支持 `options.signal`（可传 `AbortSignal.timeout(ms)`） |
 | 空问题 | 交后端处理 | 前端先拦（后端会抛 `IllegalArgumentException`） |
 
@@ -639,8 +688,8 @@ API Key 优先级（`ChatModelConfiguration` 嵌套占位符）：`SILICONFLOW_K
 | Web 切片 | `RagControllerTest`（`@WebMvcTest`，Boot 4.2 需显式引入 `spring-boot-starter-webmvc-test`） | Mock MVC |
 | 服务级 | `RagServiceTest`、`RagServiceNativeHistoryTest`、`AgentRuntimeServiceTest`、`RerankServiceTest`、`RagDataLoaderTest`、`DeepSeekOcrDocumentReaderTest` | Mock 协作对象 |
 | 集成 | `RagDataLoaderIntegrationTest`（`@Testcontainers`）、`Bm25IndexRecoveryIntegrationTest` | Docker/Milvus |
-| LLM-as-a-Judge | `FaithfulnessEvaluationTest`、`CorrectnessEvaluationTest`、`RagEvaluationTest` | `SILICONFLOW_KEY` 存在才启用 |
-| Python | `DeepEvalSpringAIRAG/tests/`（`pytest.ini` 配置，mock 掉外部依赖） | pytest |
+| LLM-as-a-Judge | `FaithfulnessEvaluationTest`、`CorrectnessEvaluationTest`、`RagEvaluationTest` | `SILICONFLOW_KEY` 存在才启用；阈值与断言见 3.8 / 3.9 |
+| Python | `DeepEvalSpringAIRAG/tests/`（`pytest.ini` 配置，mock 掉外部依赖）；实际评估入口为 `src/main.py`、`src/run_agent_eval.py` | pytest；端到端评估需运行中的后端与 Milvus |
 | 前端 | `App.test.js`（CRA + Testing Library） | jest |
 
 ---
@@ -657,7 +706,7 @@ API Key 优先级（`ChatModelConfiguration` 嵌套占位符）：`SILICONFLOW_K
 6. **上下文预算按字符不按 token**：`MAX_CONTEXT_CHARS=12000`，与模型 token 窗口无换算关系；`ContextBuilder` 超限即 `break`（后续证据整批丢弃），不做截断或按相关性回填。
 7. **GroundingChecker 只校验引用 ID 合法性**，不校验语义支撑关系；且模型若完全不引用则判 `grounded=false`（`foundCitation` 要求至少一个引用）。真正的忠实性依赖第 7 节的离线评测。
 8. **配置与代码不一致**：`metric-type=IP`、`index-type`、`client.port`、`database-name`、`consistency-level` 均未被 `RagConfiguration` 读取，实际生效的是硬编码 `COSINE`/`IVF_FLAT`/`19530`/`default`；`spring.ai.vectorstore.pinecone.*` 被当作 Milvus 索引名/维度来源（缺键会启动失败）；README 描述的 frontend-maven-plugin 未真正启用。
-9. **评测链路口径漂移**：`evaluator.run_evaluation` 把检索内容拼接当 `actual_output`（不是端到端答案），且 `evaluate_id_hit_rate([], ...)` 恒返回 0（`agent_client.py` 注释已点明该缺陷但未回灌到 evaluator）；当前 `evaluation_report.json` 的 goldens 混入了 judge 提示文本、分数 0.0。`config.py` 默认 `MILVUS_URI=10.1.1.234` 与 `application.properties` 的 `192.168.0.223` 也不同。
+9. **评测链路口径漂移**：`src/services/evaluator.py` 的 `evaluate_id_hit_rate` 对空 expected 返回 `None`（`1_generate_testset.py` 同名方法返回 `0.0`），当前 `evaluation_report.json` 的 `average_id_hit_rate=0.0` 来自聚合默认值；该入口把检索内容拼接当 `actual_output`（不是端到端答案），goldens 混入 judge 提示文本、分数 0.0。对照 RAG 九指标的缺口见 3.9：无 `ContextualPrecisionMetric` / `AnswerRelevancyMetric` / 句级 Context Relevance / MRR 聚合 / 人工评估，`retrieval_metrics.py` 与 `retrieval_golden.jsonl` 已写但未接线，`src/agent_client.py` 是未被引用的旧文件，`RagEvaluationTest` 仅断言 `passCount > 0`。另外 `config.py` 默认 `MILVUS_URI=10.1.1.234` 与 `application.properties` 的 `192.168.0.223` 不一致。
 10. **占位/死代码**：`POST /documents/upload` 固定返回不支持文案；`frontend/src/Services/ChatService.js` 请求 `/chat`（无 chatId）且无人引用。
 11. **部署脚本假设 Maven wrapper**：`Dockerfile` 执行 `./mvnw verify`，但仓库根目录没有 `mvnw`；同时容器基础镜像 JDK 21 与 `pom.xml` 的 `java.version=17` 并存（编译目标 17、运行 21）。
 12. **`application.properties` 编码不一致**：文件内多条中文注释呈双重编码乱码（与 `.properties` 按 ISO-8859-1 读取的规则混写），新增中文配置值仍需用 `\uXXXX` 转义（如 `chunking.markdown.delimiter`）。
@@ -713,7 +762,7 @@ API Key 优先级（`ChatModelConfiguration` 嵌套占位符）：`SILICONFLOW_K
 4. **启用历史**：引入带上下文预算与冲突处理的历史拼装（`ConversationContextBuilder`），并把 `traceId/evidence/plan` 一并落库，让 `GET /api/agent/history` 可回放。
 5. **升级规划器**：在 schema 约束下替换为 LLM 规划器（仍由 Java 控制检索调用），并把 `RuleBasedQueryPlanner` 保留为兜底。
 6. **收敛配置与代码**：让 `metric-type`/`index-type`/`port` 真正读取配置（或删掉无效键），移除 `pinecone.*` 遗留耦合，README 与 `pom.xml` 对齐前端构建方式，补 `mvnw`。
-7. **评测口径统一**：以 `agent_client.run_agent` 为主入口评端到端答案质量，`/retrieve` 只用于检索指标；为 ID 命中率提供人工确认的 golden expected ids；把 DeepEval 与 Java judge 的模型/阈值统一到同一份配置。
+7. **评测口径统一与补全**：以 `src/run_agent_eval.py`（`AgentClient.chat`）为主入口评端到端答案质量，`src/main.py` 的 `/retrieve` 只用于检索侧；接线 `retrieval_metrics.py` 与 `retrieval_golden.jsonl`，补齐 Context Precision（排名敏感）、Context Relevance、布尔 Hit@k、MRR 聚合，并为 ID 命中率提供人工确认的 golden expected IDs；引入小样本人工评估作为自动指标锚点（抽样 20~50 条、双人背靠背打分、复核高分低质分歧样本）；把 DeepEval 与 Java judge 的模型/阈值统一到同一份配置。
 8. **安全边界**：会话 key 绑定租户/用户并校验权限；关闭 trust-all SSL（改为可控 trustStore）；`/admin/*` 加鉴权。
 9. **补齐分块策略**：先为 `TokenLimitEnforcer`/`MarkdownProcessor` 增加可配置 `overlap`（滑动窗口）并把分隔符降级做成显式优先级链（对标 Recursive Character）；再让 DOCX 复用同一 token 切块入口并保留 Parent 段落结构以支持 Parent-Child 回传；语义/晚期分块可按需在 embedding 服务侧扩展。
 
@@ -721,6 +770,6 @@ API Key 优先级（`ChatModelConfiguration` 嵌套占位符）：`SILICONFLOW_K
 
 ## 总结
 
-项目已从"单一 RAG 演示"演进为**双通道可控 RAG 平台**：底层由 `Milvus（语义）+ Lucene BM25（关键词）+ RRF + SiliconFlow Rerank` 提供检索能力，上层由 `RagService`（一次生成）与 `AgentRuntimeService`（有界 Agent：规划 → 至多 3 次检索 → 预算化上下文组装 → 生成 → 引用校验）两条链路复用同一份数据与同一份 Redis 会话记忆；前端用 hash 路由做通道分流，并把 Agentic 通道的证据、执行步骤、traceId 与校验结果透明展示；评测由 Python DeepEval（检索质量 + Agent 端到端驱动）与 Java LLM-as-a-Judge 回归（忠实性/正确性/区分能力）组成，语料与评测集同源于 TableRAG 论文。
+项目已从"单一 RAG 演示"演进为**双通道可控 RAG 平台**：底层由 `Milvus（语义）+ Lucene BM25（关键词）+ RRF + SiliconFlow Rerank` 提供检索能力，上层由 `RagService`（一次生成）与 `AgentRuntimeService`（有界 Agent：规划 → 至多 4 次检索 → 预算化上下文组装 → 生成 → 引用校验）两条链路复用同一份数据与同一份 Redis 会话记忆；前端用 hash 路由做通道分流，并把 Agentic 通道的证据、执行步骤、traceId 与校验结果透明展示；评测由 Python DeepEval（检索侧 ContextualRecall + Agent 端到端 ContextualRecall / Faithfulness / GEval Correctness / 引用与轨迹指标）与 Java LLM-as-a-Judge 回归（忠实性/相关性/正确性）组成，对照 RAG 九大评估指标已实现 2 项（Context Recall、Faithfulness）、部分实现 3 项（Answer Relevance、Answer Correctness、Hit@k 近似）、未实现 4 项（Context Precision、Context Relevance、MRR、Human Evaluation），缺口见 3.9，语料与评测集同源于 TableRAG 论文。
 
 架构上最值得肯定的两处，一是**流程控制权始终留在 Java**（上限写死为常量、失败走结构化降级、证据不足稳定拒答），二是**超时与降级策略被显式记录在代码与配置注释中**（60s < 65s < 90s 层级、OOM 熔断、纯向量兜底）。当前最需要偿还的技术债集中在**重启后 BM25 文档身份丢失**、**配置项与实际生效值不一致**、以及**评测口径仍带早期占位实现**三处，详见第 8 节与第 10 节的优先级建议。
